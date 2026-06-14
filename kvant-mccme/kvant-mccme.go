@@ -1,52 +1,154 @@
-// Package kvant-mccme is the library behind the kvant-mccme command line:
-// the HTTP client, request shaping, and the typed data models for kvant-mccme.
-//
-// The Client here is the spine every command shares. It sets a real
-// User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
-package kvant-mccme
+// Package kvantmccme fetches articles from the Kvant journal archive at kvant.mccme.ru.
+package kvantmccme
 
 import (
 	"context"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
+
+	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/transform"
 )
 
-// DefaultUserAgent identifies the client to kvant-mccme. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "kvant-mccme/dev (+https://github.com/tamnd/kvant-mccme-cli)"
+const DefaultUserAgent = "Mozilla/5.0 (compatible; kvant-mccme-cli/dev; +https://github.com/tamnd/kvant-mccme-cli)"
 
-// Client talks to kvant-mccme over HTTP.
-type Client struct {
-	HTTP      *http.Client
+// Config holds all tuneable client parameters.
+type Config struct {
+	BaseURL   string
+	Rate      time.Duration
+	Timeout   time.Duration
+	Retries   int
 	UserAgent string
-	// Rate is the minimum gap between requests. Zero means no pacing.
-	Rate    time.Duration
-	Retries int
-
-	last time.Time
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
-func NewClient() *Client {
-	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
+// DefaultConfig returns sensible defaults.
+func DefaultConfig() Config {
+	return Config{
+		BaseURL:   "http://kvant.mccme.ru",
+		Rate:      300 * time.Millisecond,
+		Timeout:   30 * time.Second,
+		Retries:   3,
 		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
 	}
 }
 
-// Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
-func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
+// Client talks to kvant.mccme.ru.
+type Client struct {
+	cfg  Config
+	http *http.Client
+	last time.Time
+}
+
+// NewClient returns a Client with the given configuration.
+func NewClient(cfg Config) *Client {
+	return &Client{
+		cfg:  cfg,
+		http: &http.Client{Timeout: cfg.Timeout},
+	}
+}
+
+var (
+	authorRe   = regexp.MustCompile(`<A HREF=[^>]*au/[^>]+><I>([^<]+)</I></A>`)
+	titleRe    = regexp.MustCompile(`<B><B>([^<]+)</B></B>`)
+	allPagesRe = regexp.MustCompile(`<A HREF="([^"]+)">`)
+	htmlRe     = regexp.MustCompile(`<[^>]+>`)
+	spaceRe    = regexp.MustCompile(`\s+`)
+)
+
+// Articles fetches articles from a specific issue of Kvant.
+// year is 4-digit (e.g. 1970), issue is 1-based month (1-12).
+func (c *Client) Articles(ctx context.Context, year, issue int) ([]Article, error) {
+	url := fmt.Sprintf("%s/%d/%02d/index_n.htm", c.cfg.BaseURL, year, issue)
+	body, err := c.fetch(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	return parseArticles(body, year, issue, c.cfg.BaseURL), nil
+}
+
+func parseArticles(raw []byte, year, issue int, baseURL string) []Article {
+	dec := charmap.Windows1251.NewDecoder()
+	utf8, _, err := transform.Bytes(dec, raw)
+	if err != nil {
+		utf8 = raw
+	}
+	html := string(utf8)
+
+	blocks := strings.Split(html, "<BR><BR>")
+
+	var articles []Article
+	for _, block := range blocks {
+		block = strings.TrimSpace(block)
+		if block == "" {
+			continue
+		}
+
+		tm := titleRe.FindStringSubmatch(block)
+		if tm == nil {
+			continue
+		}
+		title := cleanText(tm[1])
+		if title == "" {
+			continue
+		}
+
+		authorMatches := authorRe.FindAllStringSubmatch(block, -1)
+		var authors []string
+		for _, am := range authorMatches {
+			if a := cleanText(am[1]); a != "" {
+				authors = append(authors, a)
+			}
+		}
+		author := strings.Join(authors, ", ")
+
+		var articleURL string
+		afterTitle := block[strings.Index(block, tm[0])+len(tm[0]):]
+		if m := allPagesRe.FindStringSubmatch(afterTitle); m != nil {
+			href := m[1]
+			if !strings.HasPrefix(href, "http") {
+				href = strings.TrimPrefix(href, "./../../")
+				href = strings.TrimPrefix(href, "../../")
+				href = strings.TrimPrefix(href, "../")
+				articleURL = fmt.Sprintf("%s/%s", baseURL, href)
+			} else {
+				articleURL = href
+			}
+		}
+		if articleURL == "" {
+			articleURL = fmt.Sprintf("%s/%d/%02d/index_n.htm", baseURL, year, issue)
+		}
+
+		articles = append(articles, Article{
+			Rank:   len(articles) + 1,
+			Year:   year,
+			Issue:  issue,
+			Author: author,
+			Title:  title,
+			URL:    articleURL,
+		})
+	}
+
+	return articles
+}
+
+func cleanText(s string) string {
+	s = htmlRe.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, "&nbsp;", " ")
+	s = strings.ReplaceAll(s, "&laquo;", "«")
+	s = strings.ReplaceAll(s, "&raquo;", "»")
+	s = strings.ReplaceAll(s, "&amp;", "&")
+	s = strings.ReplaceAll(s, "&lt;", "<")
+	s = strings.ReplaceAll(s, "&gt;", ">")
+	return strings.TrimSpace(spaceRe.ReplaceAllString(s, " "))
+}
+
+func (c *Client) fetch(ctx context.Context, url string) ([]byte, error) {
 	var lastErr error
-	for attempt := 0; attempt <= c.Retries; attempt++ {
+	for attempt := 0; attempt <= c.cfg.Retries; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
@@ -63,22 +165,23 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("get %s: %w", url, lastErr)
+	return nil, fmt.Errorf("fetch %s: %w", url, lastErr)
 }
 
-func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, err error) {
+func (c *Client) do(ctx context.Context, url string) ([]byte, bool, error) {
 	c.pace()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, false, err
 	}
-	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("User-Agent", c.cfg.UserAgent)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, true, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 		return nil, true, fmt.Errorf("http %d", resp.StatusCode)
@@ -88,18 +191,14 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 	}
 
 	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, true, err
-	}
-	return b, false, nil
+	return b, err != nil, err
 }
 
-// pace blocks until at least Rate has passed since the previous request.
 func (c *Client) pace() {
-	if c.Rate <= 0 {
+	if c.cfg.Rate <= 0 {
 		return
 	}
-	if wait := c.Rate - time.Since(c.last); wait > 0 {
+	if wait := c.cfg.Rate - time.Since(c.last); wait > 0 {
 		time.Sleep(wait)
 	}
 	c.last = time.Now()
