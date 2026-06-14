@@ -19,6 +19,12 @@ docker run --rm ghcr.io/tamnd/kvant-mccme:latest --help
 ## Usage
 
 ```bash
+# List all issues in the archive
+kvant-mccme issues
+
+# List issues from a specific year
+kvant-mccme issues --year 1985
+
 # List articles in the first issue of 1970
 kvant-mccme articles --year 1970 --issue 1
 
@@ -36,8 +42,15 @@ kvant-mccme articles --year 1970 --issue 1 -o table
 
 | Command | Description |
 |---------|-------------|
+| `issues` | List all issues in the Kvant journal archive |
 | `articles` | List articles from a Kvant journal issue |
 | `version` | Show version information |
+
+## Issues flags
+
+```
+-y, --year int    filter to a specific year (e.g. 1985)
+```
 
 ## Articles flags
 

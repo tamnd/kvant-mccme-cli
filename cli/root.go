@@ -72,6 +72,7 @@ func Root() *cobra.Command {
 	pf.IntVar(&app.cfg.Retries, "retries", app.cfg.Retries, "retry attempts on 429/5xx")
 
 	root.AddCommand(
+		app.issuesCmd(),
 		app.articlesCmd(),
 		newVersionCmd(),
 	)

@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,12 +54,66 @@ func NewClient(cfg Config) *Client {
 }
 
 var (
+	issueRe    = regexp.MustCompile(`href="/?(\d{4})/(\d{2})/"`)
 	authorRe   = regexp.MustCompile(`<A HREF=[^>]*au/[^>]+><I>([^<]+)</I></A>`)
 	titleRe    = regexp.MustCompile(`<B><B>([^<]+)</B></B>`)
 	allPagesRe = regexp.MustCompile(`<A HREF="([^"]+)">`)
 	htmlRe     = regexp.MustCompile(`<[^>]+>`)
 	spaceRe    = regexp.MustCompile(`\s+`)
 )
+
+// Issues fetches all issues listed on the Kvant archive root page.
+// Results are sorted by year and number ascending.
+func (c *Client) Issues(ctx context.Context) ([]Issue, error) {
+	body, err := c.fetch(ctx, c.cfg.BaseURL+"/")
+	if err != nil {
+		return nil, err
+	}
+	return parseIssues(body, c.cfg.BaseURL), nil
+}
+
+func parseIssues(raw []byte, baseURL string) []Issue {
+	dec := charmap.Windows1251.NewDecoder()
+	utf8, _, err := transform.Bytes(dec, raw)
+	if err != nil {
+		utf8 = raw
+	}
+	s := string(utf8)
+
+	type key struct{ year, number int }
+	seen := make(map[key]struct{})
+	var items []Issue
+
+	for _, m := range issueRe.FindAllStringSubmatch(s, -1) {
+		year, err1 := strconv.Atoi(m[1])
+		number, err2 := strconv.Atoi(m[2])
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		k := key{year, number}
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		items = append(items, Issue{
+			Year:   year,
+			Number: number,
+			URL:    fmt.Sprintf("%s/%d/%02d/", baseURL, year, number),
+		})
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Year != items[j].Year {
+			return items[i].Year < items[j].Year
+		}
+		return items[i].Number < items[j].Number
+	})
+
+	for i := range items {
+		items[i].Rank = i + 1
+	}
+	return items
+}
 
 // Articles fetches articles from a specific issue of Kvant.
 // year is 4-digit (e.g. 1970), issue is 1-based month (1-12).
